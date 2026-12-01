@@ -11,7 +11,9 @@ import { Entity, Column, PrimaryGeneratedColumn, Index } from 'typeorm';
  *
  * Grain is (date, utmSource, pagePath). Only sources belonging to a known
  * platform are stored, which keeps this at roughly 850 rows/day rather than the
- * ~28k/day the unfiltered dataset would produce.
+ * ~28k/day the unfiltered dataset would produce — plus Facebook paid ads,
+ * stored under the synthetic source 'facebook-ads' (FB_PAID_ADS_SOURCE in
+ * common/traffic-platforms.ts) so no platform filter picks them up.
  */
 @Entity('traffic_page_daily')
 @Index(['date', 'utmSource'])

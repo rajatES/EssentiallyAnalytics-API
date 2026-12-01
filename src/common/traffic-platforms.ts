@@ -215,6 +215,58 @@ export function platformForSource(
 }
 
 /**
+ * Facebook traffic we pay for, kept apart from the organic Facebook platform.
+ *
+ * Paid ads (live since 2026-11-24) arrive as utm_source 'facebook' — a spelling
+ * the Facebook platform matches — so the syncs re-tag them to FB_PAID_ADS_SOURCE
+ * before storing. That single re-tag takes them out of every consumer of the
+ * registry (traffic page, emailed CSV, overview, MCP) without each one needing
+ * a medium-aware filter.
+ *
+ * Newsletter sign-up ads (utm_medium=facebook, source = the creative, landing on
+ * /join/<list>/) are deliberately not shown anywhere: their sources match no
+ * platform, so they stay out without a rule.
+ */
+export const FB_PAID_ADS_SOURCE = 'facebook-ads';
+
+const FB_PAID_MEDIUMS = [
+  'social',
+  'paid-traffic',
+  'paid',
+  'cpc',
+  'paid_social',
+  'paidsocial',
+];
+// TrueAnthem auto-posts organic page content with facebook / social tags.
+const FB_ORGANIC_CAMPAIGN_MARKERS = ['trueanthem'];
+
+const lower = (v?: string | null) => (v || '').trim().toLowerCase();
+
+export function isFacebookPaidAd(
+  source?: string | null,
+  medium?: string | null,
+  campaign?: string | null,
+): boolean {
+  const c = lower(campaign);
+  return (
+    lower(source) === 'facebook' &&
+    FB_PAID_MEDIUMS.includes(lower(medium)) &&
+    !FB_ORGANIC_CAMPAIGN_MARKERS.some((m) => c.includes(m))
+  );
+}
+
+/** BigQuery twin of isFacebookPaidAd. Literals come from the constants above. */
+export function facebookPaidAdSqlBQ(src: string, med: string, camp: string) {
+  const mediums = FB_PAID_MEDIUMS.map(assertSafeLiteral)
+    .map((m) => `'${m}'`)
+    .join(', ');
+  const markers = FB_ORGANIC_CAMPAIGN_MARKERS.map(assertSafeLiteral)
+    .map((m) => `STRPOS(LOWER(IFNULL(${camp}, '')), '${m}') = 0`)
+    .join(' AND ');
+  return `(LOWER(${src}) = 'facebook' AND LOWER(${med}) IN (${mediums}) AND ${markers})`;
+}
+
+/**
  * The source filter for "social traffic", as one parenthesised OR-group.
  *
  * Pass a platform to narrow to that one; pass nothing for every platform in the

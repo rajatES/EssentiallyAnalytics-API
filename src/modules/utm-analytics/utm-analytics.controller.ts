@@ -132,6 +132,56 @@ export class AnalyticsController {
     };
   }
 
+  /** Estimated Reddit traffic that GA4 filed as (direct) — Reddit tab only. */
+  @Get('reddit-direct')
+  async getRedditDirect(
+    @Query('startDate') startDate: string,
+    @Query('endDate') endDate: string,
+    @Query('limit') limit?: string,
+  ) {
+    if (!startDate || !endDate) {
+      throw new HttpException(
+        'Missing startDate or endDate',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+    const parsedLimit = Number(limit);
+    return await this.analyticsService.getRedditDirect(
+      startDate,
+      endDate,
+      Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : 200,
+    );
+  }
+
+  /** Facebook paid ads — shown apart from organic Facebook. */
+  @Get('facebook-ads')
+  async getFacebookAds(
+    @Query('startDate') startDate: string,
+    @Query('endDate') endDate: string,
+  ) {
+    if (!startDate || !endDate) {
+      throw new HttpException(
+        'Missing startDate or endDate',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+    return await this.analyticsService.getFacebookAds(startDate, endDate);
+  }
+
+  /** Rebuild the Reddit direct-traffic aggregate in BQ and sync it. Defaults to 3 days. */
+  @MinRole(UserRole.ADMIN)
+  @Post('sync/reddit-direct')
+  async syncRedditDirect(@Query('days') days?: string) {
+    const parsed = Number(days);
+    const result = await this.analyticsService.refreshRedditDirectMetrics(
+      Number.isFinite(parsed) && parsed > 0 ? Math.min(parsed, 365) : 3,
+    );
+    return {
+      status: 'success',
+      message: `Reddit direct metrics refreshed for ${result.start}..${result.end} (${result.count} rows)`,
+    };
+  }
+
   @MinRole(UserRole.ADMIN)
   @Post('sync/manual')
   async triggerManualSync() {

@@ -6,9 +6,14 @@ import { BigQueryService } from '../../common/bigquery/bigquery.service';
 import {
   buildPlatformSourceFilter,
   buildPlatformSourceSqlBQ,
+  facebookPaidAdSqlBQ,
+  FB_PAID_ADS_SOURCE,
+  getTrafficPlatform,
+  isFacebookPaidAd,
   resolveTrafficPlatform,
 } from '../../common/traffic-platforms';
 import { TrafficPageDaily } from './entities/traffic-page-daily.entity';
+import { RedditDirectPageDaily } from './entities/reddit-direct-page-daily.entity';
 import { PagePathMapping } from '../page-mappings/entities/page-path-mapping.entity';
 import {
   compilePathMappings,
@@ -36,6 +41,8 @@ export class AnalyticsService {
     private readonly countryRepo: Repository<TrafficCountryDaily>,
     @InjectRepository(TrafficPageDaily)
     private readonly pageRepo: Repository<TrafficPageDaily>,
+    @InjectRepository(RedditDirectPageDaily)
+    private readonly redditDirectRepo: Repository<RedditDirectPageDaily>,
     @InjectRepository(PagePathMapping)
     private readonly pathMappingRepo: Repository<PagePathMapping>,
     private readonly bq: BigQueryService,
@@ -344,6 +351,14 @@ export class AnalyticsService {
     } catch (error) {
       this.logger.error('Page metrics refresh failed:', error);
     }
+
+    // Reddit direct-traffic estimate is paused (the ÷200 method didn't hold up),
+    // so skip its ~1.4 GB/day BigQuery rebuild. The endpoint and table remain.
+    // try {
+    //   await this.refreshRedditDirectMetrics(3);
+    // } catch (error) {
+    //   this.logger.error('Reddit direct metrics refresh failed:', error);
+    // }
   }
 
   // One-shot historical backfill. Rebuilds the BigQuery aggregates across the
@@ -487,6 +502,7 @@ export class AnalyticsService {
 
     const ds = AnalyticsService.BQ_DATASET;
     const sourceFilter = buildPlatformSourceSqlBQ('src');
+    const paidAd = facebookPaidAdSqlBQ('src', 'med', 'camp');
 
     const sql = `
       CREATE OR REPLACE TABLE \`${ds}.utm_page_daily_metrics\` AS
@@ -498,7 +514,9 @@ export class AnalyticsService {
           event_date,
           (SELECT value.int_value    FROM UNNEST(event_params) WHERE key = 'ga_session_id') AS ses,
           (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'page_location') AS page_location,
-          (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'source')        AS src
+          (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'source')        AS src,
+          (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'medium')        AS med,
+          (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'campaign')      AS camp
         FROM \`${ds}.events_2*\`
         WHERE event_name IN ('page_view', 'session_start')
           AND CONCAT('2', _TABLE_SUFFIX) BETWEEN '${start}' AND '${end}'
@@ -510,6 +528,8 @@ export class AnalyticsService {
           -- so a session is credited to the page it actually entered on.
           ARRAY_AGG(page_location IGNORE NULLS ORDER BY event_timestamp LIMIT 1)[SAFE_OFFSET(0)] AS landing,
           ARRAY_AGG(src           IGNORE NULLS ORDER BY event_timestamp LIMIT 1)[SAFE_OFFSET(0)] AS src,
+          ARRAY_AGG(med           IGNORE NULLS ORDER BY event_timestamp LIMIT 1)[SAFE_OFFSET(0)] AS med,
+          ARRAY_AGG(camp          IGNORE NULLS ORDER BY event_timestamp LIMIT 1)[SAFE_OFFSET(0)] AS camp,
           -- event_date (property timezone) keeps this consistent with traffic_daily,
           -- rather than deriving a UTC date from the timestamp.
           ARRAY_AGG(event_date    IGNORE NULLS ORDER BY event_timestamp LIMIT 1)[SAFE_OFFSET(0)] AS event_date,
@@ -521,7 +541,7 @@ export class AnalyticsService {
       )
       SELECT
         PARSE_DATE('%Y%m%d', event_date) AS date,
-        LOWER(src) AS utm_source,
+        IF(${paidAd}, '${FB_PAID_ADS_SOURCE}', LOWER(src)) AS utm_source,
         REGEXP_EXTRACT(landing, r'https?://[^/]+(/[^?#]*)') AS page_path,
         COUNT(*) AS sessions,
         SUM(pageviews) AS pageviews,
@@ -579,10 +599,28 @@ export class AnalyticsService {
     }
 
     const rows = Array.from(pageMap.values());
+    if (!rows.length) return 0;
+
+    // The BQ table holds every row for the days it covers, so those days are
+    // replaced outright. A plain upsert would leave behind keys that stopped
+    // existing — e.g. a page's ad sessions still filed under 'facebook' after
+    // they started being re-tagged as facebook-ads.
+    const dates = rows.map((r) => String(r.date)).sort();
     const CHUNK = 1000;
-    for (let i = 0; i < rows.length; i += CHUNK) {
-      await this.pageRepo.upsert(rows.slice(i, i + CHUNK), ['dimensionHash']);
-    }
+    await this.pageRepo.manager.transaction(async (em) => {
+      await em
+        .createQueryBuilder()
+        .delete()
+        .from(TrafficPageDaily)
+        .where('date >= :from AND date <= :to', {
+          from: dates[0],
+          to: dates[dates.length - 1],
+        })
+        .execute();
+      for (let i = 0; i < rows.length; i += CHUNK) {
+        await em.upsert(TrafficPageDaily, rows.slice(i, i + CHUNK), ['dimensionHash']);
+      }
+    });
 
     this.logger.log(`Upserted ${rows.length} landing-page records.`);
     return rows.length;
@@ -593,6 +631,280 @@ export class AnalyticsService {
     const range = await this.buildPageMetrics(days);
     const count = await this.syncPageMetrics();
     return { ...range, count };
+  }
+
+  /**
+   * Reddit links posted in comments and sub-threads frequently reach the site
+   * without a referrer, so GA4 counts them as (direct). We can't see those
+   * views, so the Reddit tab estimates them: every REDDIT_DIRECT_RATIO direct
+   * sessions on a Reddit-promoted article count as one Reddit visit.
+   */
+  static readonly REDDIT_DIRECT_RATIO = 200;
+
+  /**
+   * Same session derivation as buildPageMetrics. A page counts as
+   * Reddit-promoted on a day only if Reddit sent it at least one session that
+   * day, so an evergreen article's direct traffic months later isn't credited.
+   * The homepage is excluded — its direct traffic is bookmarks and typed URLs.
+   */
+  async buildRedditDirectMetrics(days = 3) {
+    const end = format(subDays(new Date(), 1), 'yyyyMMdd');
+    const start = format(subDays(new Date(), days), 'yyyyMMdd');
+
+    if (!/^\d{8}$/.test(start) || !/^\d{8}$/.test(end)) {
+      throw new Error(`Invalid date suffix: start=${start} end=${end}`);
+    }
+
+    const ds = AnalyticsService.BQ_DATASET;
+    const reddit = getTrafficPlatform('reddit');
+    if (!reddit) throw new Error('Reddit is missing from the platform registry');
+    const redditFilter = buildPlatformSourceSqlBQ('src', reddit);
+
+    const sql = `
+      CREATE OR REPLACE TABLE \`${ds}.reddit_direct_page_daily\` AS
+      WITH ev AS (
+        SELECT
+          user_pseudo_id,
+          event_timestamp,
+          event_name,
+          event_date,
+          (SELECT value.int_value    FROM UNNEST(event_params) WHERE key = 'ga_session_id') AS ses,
+          (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'page_location') AS page_location,
+          (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'source')        AS src
+        FROM \`${ds}.events_2*\`
+        WHERE event_name IN ('page_view', 'session_start')
+          AND CONCAT('2', _TABLE_SUFFIX) BETWEEN '${start}' AND '${end}'
+      ),
+      sess AS (
+        SELECT
+          ARRAY_AGG(page_location IGNORE NULLS ORDER BY event_timestamp LIMIT 1)[SAFE_OFFSET(0)] AS landing,
+          ARRAY_AGG(src           IGNORE NULLS ORDER BY event_timestamp LIMIT 1)[SAFE_OFFSET(0)] AS src,
+          ARRAY_AGG(event_date    IGNORE NULLS ORDER BY event_timestamp LIMIT 1)[SAFE_OFFSET(0)] AS event_date,
+          COUNTIF(event_name = 'page_view') AS pageviews
+        FROM ev
+        WHERE ses IS NOT NULL
+        GROUP BY user_pseudo_id, ses
+      ),
+      paths AS (
+        SELECT
+          PARSE_DATE('%Y%m%d', event_date) AS date,
+          LOWER(src) AS src,
+          REGEXP_EXTRACT(landing, r'https?://[^/]+(/[^?#]*)') AS page_path,
+          pageviews
+        FROM sess
+        WHERE landing IS NOT NULL AND event_date IS NOT NULL
+      ),
+      reddit AS (
+        SELECT date, page_path, COUNT(*) AS reddit_sessions
+        FROM paths
+        WHERE ${redditFilter}
+        GROUP BY 1, 2
+      ),
+      direct AS (
+        SELECT date, page_path, COUNT(*) AS direct_sessions, SUM(pageviews) AS direct_pageviews
+        FROM paths
+        WHERE src IS NULL OR src = '(direct)'
+        GROUP BY 1, 2
+      )
+      SELECT
+        r.date,
+        r.page_path,
+        r.reddit_sessions,
+        COALESCE(d.direct_sessions, 0) AS direct_sessions,
+        COALESCE(d.direct_pageviews, 0) AS direct_pageviews
+      FROM reddit r
+      LEFT JOIN direct d USING (date, page_path)
+      WHERE r.page_path IS NOT NULL AND r.page_path != '/';
+    `;
+
+    await this.bq.query(sql);
+    this.logger.log(`Reddit direct metrics rebuilt in BQ for ${start}..${end}`);
+    return { start, end };
+  }
+
+  async syncRedditDirectMetrics() {
+    const stream = await this.bq.queryStream(`
+      SELECT date, page_path, reddit_sessions, direct_sessions, direct_pageviews
+      FROM \`${AnalyticsService.BQ_DATASET}.reddit_direct_page_daily\`
+    `);
+
+    const rows: Partial<RedditDirectPageDaily>[] = [];
+    for await (const row of stream) {
+      const date = row.date?.value || row.date;
+      if (!date || !row.page_path) continue;
+      rows.push({
+        dimensionHash: crypto
+          .createHash('md5')
+          .update(`${date}|${row.page_path}`)
+          .digest('hex'),
+        date,
+        pagePath: row.page_path,
+        redditSessions: Number(row.reddit_sessions) || 0,
+        directSessions: Number(row.direct_sessions) || 0,
+        directPageviews: Number(row.direct_pageviews) || 0,
+      });
+    }
+
+    const CHUNK = 1000;
+    for (let i = 0; i < rows.length; i += CHUNK) {
+      await this.redditDirectRepo.upsert(rows.slice(i, i + CHUNK), [
+        'dimensionHash',
+      ]);
+    }
+
+    this.logger.log(`Upserted ${rows.length} reddit-direct records.`);
+    return rows.length;
+  }
+
+  async refreshRedditDirectMetrics(days = 3) {
+    const range = await this.buildRedditDirectMetrics(days);
+    const count = await this.syncRedditDirectMetrics();
+    return { ...range, count };
+  }
+
+  async getRedditDirect(startDate: string, endDate: string, limit = 200) {
+    const ratio = AnalyticsService.REDDIT_DIRECT_RATIO;
+    const range = { startDate, endDate };
+
+    const [daily, pages, span] = await Promise.all([
+      this.redditDirectRepo
+        .createQueryBuilder('r')
+        .select("TO_CHAR(r.date, 'YYYY-MM-DD')", 'date')
+        .addSelect('COUNT(*)', 'pages')
+        .addSelect('SUM(r.redditSessions)', 'reddit_sessions')
+        .addSelect('SUM(r.directSessions)', 'direct_sessions')
+        .where('r.date >= :startDate AND r.date <= :endDate', range)
+        .groupBy('r.date')
+        .orderBy('r.date', 'ASC')
+        .getRawMany(),
+      this.redditDirectRepo
+        .createQueryBuilder('r')
+        .select('r.pagePath', 'page_path')
+        .addSelect('COUNT(*)', 'days')
+        .addSelect('SUM(r.redditSessions)', 'reddit_sessions')
+        .addSelect('SUM(r.directSessions)', 'direct_sessions')
+        .addSelect('SUM(r.directPageviews)', 'direct_pageviews')
+        .where('r.date >= :startDate AND r.date <= :endDate', range)
+        .groupBy('r.pagePath')
+        .orderBy('direct_sessions', 'DESC')
+        .getRawMany(),
+      this.redditDirectRepo
+        .createQueryBuilder('r')
+        .select(`TO_CHAR(MIN(r.date), 'YYYY-MM-DD')`, 'from')
+        .addSelect(`TO_CHAR(MAX(r.date), 'YYYY-MM-DD')`, 'through')
+        .getRawOne<{ from: string | null; through: string | null }>(),
+    ]);
+
+    const compiled = compilePathMappings(await this.pathMappingRepo.find());
+    const estimate = (direct: number) => direct / ratio;
+
+    const pageRows = pages.map((r) => {
+      const direct = Number(r.direct_sessions) || 0;
+      const match = matchPagePath(r.page_path, compiled);
+      return {
+        page_path: r.page_path,
+        days: Number(r.days) || 0,
+        redditSessions: Number(r.reddit_sessions) || 0,
+        directSessions: direct,
+        directPageviews: Number(r.direct_pageviews) || 0,
+        estimated: estimate(direct),
+        section: match?.category || this.sectionFromPath(r.page_path),
+        pageName: match?.pageName || null,
+      };
+    });
+
+    const totals = pageRows.reduce(
+      (t, r) => {
+        t.redditSessions += r.redditSessions;
+        t.directSessions += r.directSessions;
+        return t;
+      },
+      { pages: pageRows.length, redditSessions: 0, directSessions: 0 },
+    );
+
+    return {
+      ratio,
+      coverage: { from: span?.from ?? null, through: span?.through ?? null },
+      totals: { ...totals, estimated: estimate(totals.directSessions) },
+      daily: daily.map((d) => {
+        const direct = Number(d.direct_sessions) || 0;
+        return {
+          date: d.date,
+          pages: Number(d.pages) || 0,
+          redditSessions: Number(d.reddit_sessions) || 0,
+          directSessions: direct,
+          estimated: estimate(direct),
+        };
+      }),
+      pages: pageRows.slice(0, Math.min(Math.max(limit, 1), 5000)),
+    };
+  }
+
+  /**
+   * Facebook paid ads, kept out of the Facebook platform by the facebook-ads
+   * re-tag. Sessions come from traffic_daily, like the Facebook tab's own
+   * figures, so the two add up on one basis. Views come from the landing-page
+   * table, which credits every page_view in a session rather than only the
+   * landing hit.
+   */
+  async getFacebookAds(startDate: string, endDate: string) {
+    const range = { startDate, endDate };
+    // Campaign names arrive both raw and URL-encoded ('ad+traffic+ads+test').
+    const campaign = "REPLACE(a.utmCampaign, '+', ' ')";
+    const base = () =>
+      this.trafficRepo
+        .createQueryBuilder('a')
+        .where('a.date >= :startDate AND a.date <= :endDate', range)
+        .andWhere('a.utmSource = :paidSrc', { paidSrc: FB_PAID_ADS_SOURCE });
+
+    const [daily, campaigns, pages, firstSeen] = await Promise.all([
+      base()
+        .select("TO_CHAR(a.date, 'YYYY-MM-DD')", 'date')
+        .addSelect('SUM(a.sessions)', 'sessions')
+        .groupBy('a.date')
+        .orderBy('a.date', 'ASC')
+        .getRawMany(),
+      base()
+        .select(campaign, 'name')
+        .addSelect('SUM(a.sessions)', 'sessions')
+        .groupBy(campaign)
+        .orderBy('sessions', 'DESC')
+        .limit(50)
+        .getRawMany(),
+      this.pageRepo
+        .createQueryBuilder('p')
+        .select('p.pagePath', 'page_path')
+        .addSelect('SUM(p.sessions)', 'sessions')
+        .addSelect('SUM(p.pageviews)', 'pageviews')
+        .where('p.date >= :startDate AND p.date <= :endDate', range)
+        .andWhere('p.utmSource = :src', { src: FB_PAID_ADS_SOURCE })
+        .groupBy('p.pagePath')
+        .orderBy('sessions', 'DESC')
+        .getRawMany(),
+      this.pageRepo
+        .createQueryBuilder('p')
+        .select(`TO_CHAR(MIN(p.date), 'YYYY-MM-DD')`, 'from')
+        .where('p.utmSource = :src', { src: FB_PAID_ADS_SOURCE })
+        .getRawOne<{ from: string | null }>(),
+    ]);
+
+    const pageRows = pages.map((r) => ({
+      page_path: r.page_path,
+      sessions: Number(r.sessions) || 0,
+      pageviews: Number(r.pageviews) || 0,
+    }));
+
+    return {
+      sessions: daily.reduce((t, d) => t + (Number(d.sessions) || 0), 0),
+      views: pageRows.reduce((t, r) => t + r.pageviews, 0),
+      viewsFrom: firstSeen?.from ?? null,
+      daily: daily.map((d) => ({ date: d.date, sessions: Number(d.sessions) || 0 })),
+      campaigns: campaigns.map((c) => ({
+        name: c.name || '(not set)',
+        sessions: Number(c.sessions) || 0,
+      })),
+      pages: pageRows.slice(0, 25),
+    };
   }
 
   async syncBigQueryData(fullSync: boolean = true) {
@@ -632,9 +944,11 @@ export class AnalyticsService {
       // key count small, so the full map fits in memory; we write once at the end.
       for await (const row of stream) {
         const date = row.date?.value || row.date;
-        const utmSource = row.utm_source || '(direct)';
         const utmMedium = row.utm_medium || '(none)';
         const utmCampaign = row.utm_campaign || '(not set)';
+        const utmSource = isFacebookPaidAd(row.utm_source, utmMedium, utmCampaign)
+          ? FB_PAID_ADS_SOURCE
+          : row.utm_source || '(direct)';
         const country = row.country || 'Unknown';
 
         const sessions = Number(row.sessions) || 0;

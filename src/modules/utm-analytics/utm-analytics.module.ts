@@ -5,6 +5,7 @@ import { AnalyticsController } from './utm-analytics.controller';
 import { TrafficDaily } from './entities/traffic-daily.entity';
 import { TrafficCountryDaily } from './entities/traffic-country-daily.entity';
 import { TrafficPageDaily } from './entities/traffic-page-daily.entity';
+import { RedditDirectPageDaily } from './entities/reddit-direct-page-daily.entity';
 import { PagePathMapping } from '../page-mappings/entities/page-path-mapping.entity';
 import { BigQueryModule } from '../../common/bigquery/bigquery.module';
 
@@ -14,6 +15,7 @@ import { BigQueryModule } from '../../common/bigquery/bigquery.module';
       TrafficDaily,
       TrafficCountryDaily,
       TrafficPageDaily,
+      RedditDirectPageDaily,
       PagePathMapping,
     ]),
     BigQueryModule,
