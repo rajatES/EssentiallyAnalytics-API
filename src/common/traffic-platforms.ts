@@ -237,8 +237,16 @@ const FB_PAID_MEDIUMS = [
   'paid_social',
   'paidsocial',
 ];
-// TrueAnthem auto-posts organic page content with facebook / social tags.
-const FB_ORGANIC_CAMPAIGN_MARKERS = ['trueanthem'];
+// facebook / social is also used by organic posting: TrueAnthem, fb_autopost,
+// scheduled posts and the cricket pages, plus untagged referrals. Seen in
+// traffic_daily Apr–Nov 2026, before any ads ran.
+const FB_ORGANIC_CAMPAIGN_MARKERS = [
+  'trueanthem',
+  'autopost',
+  'userscheduled',
+  'cricket',
+];
+const FB_ORGANIC_CAMPAIGNS = ['(referral)', '(not set)', ''];
 
 const lower = (v?: string | null) => (v || '').trim().toLowerCase();
 
@@ -251,6 +259,7 @@ export function isFacebookPaidAd(
   return (
     lower(source) === 'facebook' &&
     FB_PAID_MEDIUMS.includes(lower(medium)) &&
+    !FB_ORGANIC_CAMPAIGNS.includes(c) &&
     !FB_ORGANIC_CAMPAIGN_MARKERS.some((m) => c.includes(m))
   );
 }
@@ -260,10 +269,13 @@ export function facebookPaidAdSqlBQ(src: string, med: string, camp: string) {
   const mediums = FB_PAID_MEDIUMS.map(assertSafeLiteral)
     .map((m) => `'${m}'`)
     .join(', ');
+  const c = `LOWER(TRIM(IFNULL(${camp}, '')))`;
+  // '(' and ')' fail assertSafeLiteral, so these fixed values are inlined as-is.
+  const organic = FB_ORGANIC_CAMPAIGNS.map((v) => `'${v}'`).join(', ');
   const markers = FB_ORGANIC_CAMPAIGN_MARKERS.map(assertSafeLiteral)
-    .map((m) => `STRPOS(LOWER(IFNULL(${camp}, '')), '${m}') = 0`)
+    .map((m) => `STRPOS(${c}, '${m}') = 0`)
     .join(' AND ');
-  return `(LOWER(${src}) = 'facebook' AND LOWER(${med}) IN (${mediums}) AND ${markers})`;
+  return `(LOWER(${src}) = 'facebook' AND LOWER(${med}) IN (${mediums}) AND ${c} NOT IN (${organic}) AND ${markers})`;
 }
 
 /**

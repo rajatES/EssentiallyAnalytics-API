@@ -1,7 +1,8 @@
 -- Moves Facebook paid-ad traffic (live since 2026-11-24) out of the organic
 -- Facebook platform by re-tagging its stored source 'facebook' -> 'facebook-ads'.
 -- New syncs re-tag at ingest (isFacebookPaidAd in common/traffic-platforms.ts);
--- this fixes the rows stored before that.
+-- this fixes the rows stored before that. The campaign rules below must match
+-- FB_ORGANIC_CAMPAIGNS / FB_ORGANIC_CAMPAIGN_MARKERS there.
 --
 -- Run by hand BEFORE deploying the matching API build:
 --
@@ -13,7 +14,8 @@
 --
 --   POST /v1/analytics/sync/pages?days=10
 --
--- Safe to re-run: the second run finds nothing left to move.
+-- Safe to re-run. The second block undoes rows an earlier, broader version of
+-- this rule moved (organic posting such as fb_autopost, Apr–Nov 2026).
 
 BEGIN;
 
@@ -25,7 +27,8 @@ WITH moved AS (
   DELETE FROM traffic_daily
   WHERE LOWER(TRIM("utmSource")) = 'facebook'
     AND LOWER(TRIM("utmMedium")) IN ('social', 'paid-traffic', 'paid', 'cpc', 'paid_social', 'paidsocial')
-    AND POSITION('trueanthem' IN LOWER("utmCampaign")) = 0
+    AND LOWER(TRIM("utmCampaign")) NOT IN ('(referral)', '(not set)', '')
+    AND LOWER("utmCampaign") !~ '(trueanthem|autopost|userscheduled|cricket)'
   RETURNING *
 )
 INSERT INTO traffic_daily (
@@ -42,9 +45,34 @@ FROM moved
 GROUP BY date, "utmMedium", "utmCampaign"
 ON CONFLICT ("dimensionHash") DO NOTHING;
 
+-- Undo: anything tagged facebook-ads that the rule now calls organic goes back
+-- to 'facebook'.
+WITH restored AS (
+  DELETE FROM traffic_daily
+  WHERE "utmSource" = 'facebook-ads'
+    AND (
+      LOWER(TRIM("utmCampaign")) IN ('(referral)', '(not set)', '')
+      OR LOWER("utmCampaign") ~ '(trueanthem|autopost|userscheduled|cricket)'
+    )
+  RETURNING *
+)
+INSERT INTO traffic_daily (
+  "dimensionHash", date, "utmSource", "utmMedium", "utmCampaign",
+  sessions, pageviews, users, "newUsers", "recurringUsers",
+  "identifiedUsers", "eventCount", "engagementRate"
+)
+SELECT
+  md5(TO_CHAR(date, 'YYYY-MM-DD') || '|facebook|' || "utmMedium" || '|' || "utmCampaign"),
+  date, 'facebook', "utmMedium", "utmCampaign",
+  SUM(sessions), SUM(pageviews), SUM(users), SUM("newUsers"), SUM("recurringUsers"),
+  SUM("identifiedUsers"), SUM("eventCount"), AVG("engagementRate")
+FROM restored
+GROUP BY date, "utmMedium", "utmCampaign"
+ON CONFLICT ("dimensionHash") DO NOTHING;
+
 -- traffic_country_daily has no medium, so this moves every 'facebook' row from
--- the day ads started. The only organic traffic under that exact source is
--- TrueAnthem (~50 sessions/month), which is mislabelled as ads for those days.
+-- the day ads started. Organic traffic under that exact source since then is
+-- ~100 sessions (TrueAnthem, tests), which is mislabelled as ads for those days.
 WITH moved AS (
   DELETE FROM traffic_country_daily
   WHERE LOWER(TRIM("utmSource")) = 'facebook'
