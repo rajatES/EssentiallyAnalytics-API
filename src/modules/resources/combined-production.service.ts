@@ -77,7 +77,37 @@ export interface SheetRoundupResult {
      */
     bbNews: { readAt: string | null; error: string | null };
   };
+  yahooUnpublished: YahooUnpublished;
 }
+
+/**
+ * Yahoo-sheet articles with a submission time and no publish time, counted
+ * once they have waited `thresholdMinutes`, split by where the sheet says they
+ * are. `total` is every one of them, whatever the status.
+ */
+export interface UnpublishedCounts {
+  /** No editorial verdict yet: blank, Verifying, or anything not below. */
+  notVerified: number;
+  /** Marked Verified (or Scheduled / Live) but never stamped as published. */
+  verified: number;
+  onHold: number;
+  scrapped: number;
+  total: number;
+}
+
+export interface YahooUnpublished {
+  thresholdMinutes: number;
+  /** The moment the wait was measured to. */
+  asOf: string;
+  totals: UnpublishedCounts;
+  /** Every division on the Yahoo sheet, zeros included. */
+  divisions: ({ division: string } & UnpublishedCounts)[];
+}
+
+type UnpublishedStatus = Exclude<keyof UnpublishedCounts, 'total'>;
+
+/** How long after submission a Yahoo article with no publish time starts counting. */
+export const UNPUBLISHED_AFTER_MINUTES = 25;
 
 /** A side's or sheet's counts, plus what is still waiting for an editor. */
 export interface RoundupSheetCounts extends RoundupCounts {
@@ -112,6 +142,8 @@ interface Piece {
   sentBack: boolean;
   /** Submitted or published, yet nothing places it on a day. */
   undated: boolean;
+  /** Yahoo sheet only: submitted at this time and with no publish time since. */
+  unpublished?: { submittedAt: Date; status: UnpublishedStatus };
 }
 
 export interface PublishedArticle {
@@ -130,6 +162,13 @@ const MIN_TITLE_KEY = 20;
 const split = (): Split => ({ yahoo: 0, nonYahoo: 0, total: 0 });
 const counts = (): RoundupCounts => ({ written: 0, edited: 0, published: 0 });
 const sheetCounts = (): RoundupSheetCounts => ({ ...counts(), pendingEditor: 0 });
+const unpublishedCounts = (): UnpublishedCounts => ({ notVerified: 0, verified: 0, onHold: 0, scrapped: 0, total: 0 });
+
+function unpublishedStatus(y: YpPiece): UnpublishedStatus {
+  if (ypStages.isKilled(y)) return 'scrapped';
+  if (ypStages.isOnHold(y)) return 'onHold';
+  return ypStages.isVerified(y) ? 'verified' : 'notVerified';
+}
 
 interface Outcome {
   submitted: boolean;
@@ -339,6 +378,12 @@ export class CombinedProductionService {
         awaitingEditor: awaitingEditor(y.editorAt, outcome),
         sentBack: false,
         undated: (ypStages.isSubmitted(y) && !submittedDay) || (published && !publishedDay),
+        // The WP live time counts as a publish time too; it is rarely filled
+        // when the publishing stamp is not.
+        unpublished:
+          y.submittedAt && !y.editorAt && !y.liveAt
+            ? { submittedAt: y.submittedAt, status: unpublishedStatus(y) }
+            : undefined,
       });
     }
 
@@ -513,8 +558,12 @@ export class CombinedProductionService {
    *
    * Yahoo also takes in the BB News workbook, which only the roundup counts;
    * `get()` and the Combined tab are the two sheets alone.
+   *
+   * `yahooUnpublished` is the Yahoo sheet alone: BB News stopped filling its
+   * live-time columns in October, so nearly every row of it would read as
+   * never published.
    */
-  async roundup(params: { startDate?: string; endDate?: string }): Promise<SheetRoundupResult> {
+  async roundup(params: { startDate?: string; endDate?: string }, now = new Date()): Promise<SheetRoundupResult> {
     const [{ pieces: synced, twins }, bb] = await Promise.all([this.loadPieces(), this.bbNews.read()]);
     const onYahooSheet = new Set(
       synced.filter((p) => p.yahoo).map((p) => normalizeTitleKey(p.title)).filter((k) => k.length >= MIN_TITLE_KEY),
@@ -538,8 +587,24 @@ export class CombinedProductionService {
     }
     if (bb.readAt) sides.yahoo.set(BB_NEWS, sheetCounts());
 
+    const unpublishedBefore = now.getTime() - UNPUBLISHED_AFTER_MINUTES * 60_000;
+    const unpublishedTotals = unpublishedCounts();
+    const unpublishedByDivision = new Map<string, UnpublishedCounts>();
+
     let undated = 0;
     for (const p of pieces) {
+      if (p.id.startsWith('yp:')) {
+        if (!unpublishedByDivision.has(p.sheet)) unpublishedByDivision.set(p.sheet, unpublishedCounts());
+        const u = p.unpublished;
+        if (u && inRange(p.submittedDay) && u.submittedAt.getTime() <= unpublishedBefore) {
+          const row = unpublishedByDivision.get(p.sheet)!;
+          row[u.status]++;
+          row.total++;
+          unpublishedTotals[u.status]++;
+          unpublishedTotals.total++;
+        }
+      }
+
       const side = p.yahoo ? 'yahoo' : 'nonYahoo';
       if (!sides[side].has(p.sheet)) sides[side].set(p.sheet, sheetCounts());
       const sheet = sides[side].get(p.sheet)!;
@@ -588,6 +653,14 @@ export class CombinedProductionService {
           .length,
         undated,
         bbNews: { readAt: bb.readAt?.toISOString() ?? null, error: bb.error },
+      },
+      yahooUnpublished: {
+        thresholdMinutes: UNPUBLISHED_AFTER_MINUTES,
+        asOf: now.toISOString(),
+        totals: unpublishedTotals,
+        divisions: [...unpublishedByDivision.entries()]
+          .map(([division, c]) => ({ division, ...c }))
+          .sort((a, b) => b.total - a.total || a.division.localeCompare(b.division)),
       },
     };
   }
