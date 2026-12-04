@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { In, Repository } from 'typeorm';
 import { DailyRevenue } from './entities/daily-revenue.entity';
 import { RevenueMapping } from './entities/revenue-mapping.entity';
 import {
@@ -8,6 +8,7 @@ import {
   windowResult,
 } from '../../common/headline-windows';
 import { normalizeExplicitUrl } from '../../common/page-links';
+import type { BulkLabelUpdate } from '../../common/bulk-label-updates';
 
 @Injectable()
 export class RevenueService {
@@ -38,6 +39,42 @@ export class RevenueService {
         .where('"pageName" = :pageName', { pageName: row.pageName })
         .execute();
     }
+
+    return this.getMappings();
+  }
+
+  /**
+   * Apply a CSV import in one transaction, so a half-applied upload can't
+   * leave the team list in a state nobody previewed. Same-named rows follow
+   * along, as they do for a single edit.
+   */
+  async bulkUpdateTeams(updates: BulkLabelUpdate[]) {
+    const idsByTeam = new Map<string, number[]>();
+    for (const { id, label } of updates) {
+      const normalizedTeam = label ?? 'Unassigned';
+      idsByTeam.set(normalizedTeam, [
+        ...(idsByTeam.get(normalizedTeam) ?? []),
+        id,
+      ]);
+    }
+
+    await this.mappingRepo.manager.transaction(async (em) => {
+      const repo = em.getRepository(RevenueMapping);
+      for (const [team, ids] of idsByTeam) {
+        const rows = await repo.find({
+          select: ['pageName'],
+          where: { id: In(ids) },
+        });
+        const names = [...new Set(rows.map((r) => r.pageName))];
+        if (!names.length) continue;
+        await repo
+          .createQueryBuilder()
+          .update()
+          .set({ team })
+          .where('"pageName" IN (:...names)', { names })
+          .execute();
+      }
+    });
 
     return this.getMappings();
   }

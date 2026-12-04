@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, In } from 'typeorm';
 import { ReportSportsMapping } from './entities/report-sports-mapping.entity';
+import type { BulkLabelUpdate } from '../../common/bulk-label-updates';
 
 @Injectable()
 export class ReportSportsMappingsService {
@@ -67,6 +68,30 @@ export class ReportSportsMappingsService {
         .where({ id: In(ids) })
         .execute();
     }
+
+    return this.findAll();
+  }
+
+  /** CSV bulk import, applied all-or-nothing. */
+  async bulkUpdateSports(
+    updates: BulkLabelUpdate[],
+  ): Promise<ReportSportsMapping[]> {
+    const idsBySport = new Map<string | null, number[]>();
+    for (const { id, label } of updates) {
+      idsBySport.set(label, [...(idsBySport.get(label) ?? []), id]);
+    }
+
+    await this.mappingRepo.manager.transaction(async (em) => {
+      const repo = em.getRepository(ReportSportsMapping);
+      for (const [sport, ids] of idsBySport) {
+        await repo
+          .createQueryBuilder()
+          .update()
+          .set({ sport })
+          .where({ id: In(ids) })
+          .execute();
+      }
+    });
 
     return this.findAll();
   }

@@ -3,6 +3,7 @@ import { RevenueService } from './revenue.service';
 import { Section } from '../../common/decorators/section.decorator';
 import { MinRole } from '../../common/decorators/min-role.decorator';
 import { UserRole } from '../auth/entities/user.entity';
+import { parseBulkLabelUpdates } from '../../common/bulk-label-updates';
 
 // Revenue is the one Social Media page its plain users do not get.
 @Controller('v1/revenue')
@@ -45,6 +46,16 @@ export class RevenueController {
       await this.revenueService.updateMappingTeam(id, team);
     }
     return this.revenueService.getMappings();
+  }
+
+  /** CSV bulk import; the browser resolves rows to IDs and previews first. */
+  @Patch('mappings/bulk')
+  async bulkUpdateTeams(
+    @Body() body: { updates: { id: number; team: string | null }[] },
+  ) {
+    return this.revenueService.bulkUpdateTeams(
+      parseBulkLabelUpdates(body?.updates, 'team'),
+    );
   }
 
   @Patch('mappings/:id')
